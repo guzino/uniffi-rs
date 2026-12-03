@@ -121,13 +121,8 @@ where
     fn poll(&mut self, context: &mut Context<'_>) -> bool {
         if self.result.is_some() {
             true
-        } else if let Some(future) = &mut self.future {
-            // SAFETY: We can call Pin::new_unchecked because:
-            //    - This is the only time we get a &mut to `self.future`
-            //    - We never poll the future after it's moved (for example by using take())
-            //    - We never move RustFuture, which contains us.
-            //    - RustFuture is private to this module so no other code can move it.
-            let pinned = unsafe { Pin::new_unchecked(future) };
+        } else if self.future.is_some() {
+            let future = &mut self.future;
             // Run the poll and lift the result if it's ready
             let mut out_status = RustCallStatus::default();
             let result: Option<Poll<T::ReturnType>> = rust_call_with_out_status(
@@ -136,22 +131,36 @@ where
                 // default.  If the future panics, it may be in an invalid state.
                 //
                 // However, we can safely use `AssertUnwindSafe` since a panic will lead the `None`
-                // case below and we will never poll the future again.
-                panic::AssertUnwindSafe(|| match pinned.poll(context) {
-                    Poll::Pending => Ok(Poll::Pending),
-                    Poll::Ready(Ok(v)) => T::lower_return(v).map(Poll::Ready),
-                    Poll::Ready(Err(e)) => T::handle_failed_lift(e).map(Poll::Ready),
+                // case below, where we drop the future without polling it again.
+                panic::AssertUnwindSafe(|| {
+                    // SAFETY: We can call Pin::new_unchecked because:
+                    //    - We never move the future out of `self.future`, we only drop it in
+                    //      place by setting `self.future` to `None`.
+                    //    - We never move RustFuture, which contains us.
+                    //    - RustFuture is private to this module so no other code can move it.
+                    let pinned = unsafe { Pin::new_unchecked(future.as_mut().unwrap()) };
+                    let Poll::Ready(result) = pinned.poll(context) else {
+                        return Ok(Poll::Pending);
+                    };
+                    // Drop the future as soon as it's ready, inside `rust_call_with_out_status`.
+                    *future = None;
+                    match result {
+                        Ok(v) => T::lower_return(v).map(Poll::Ready),
+                        Err(e) => T::handle_failed_lift(e).map(Poll::Ready),
+                    }
                 }),
             );
             match result {
                 Some(Poll::Pending) => false,
                 Some(Poll::Ready(v)) => {
-                    self.future = None;
                     self.result = Some(Ok(v));
                     true
                 }
                 None => {
-                    self.future = None;
+                    // The future panicked, so it may still own state with `Drop` code.  An
+                    // `async fn` drops its locals while unwinding if the `poll()` call panics,
+                    // but a hand-written future might not.
+                    drop_catching_panic(|| self.future = None);
                     self.result = Some(Err(out_status));
                     true
                 }
@@ -174,8 +183,22 @@ where
     }
 
     fn free(&mut self) {
-        self.future = None;
+        // If the future never completed, then this runs its `Drop` code.  For example, when the
+        // foreign side cancels an async call.
+        drop_catching_panic(|| self.future = None);
         self.result = None;
+    }
+}
+
+/// Run `drop_fn`, ignoring any panic from a `Drop` impl
+///
+/// The panic hook has already reported the panic and there's nothing else we can do with it here.
+/// Dropping the panic payload can panic too, in which case we leak it.
+fn drop_catching_panic(drop_fn: impl FnOnce()) {
+    if let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(drop_fn)) {
+        if let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(move || drop(payload))) {
+            std::mem::forget(payload);
+        }
     }
 }
 
